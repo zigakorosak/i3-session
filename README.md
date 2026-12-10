@@ -8,12 +8,21 @@ It's a single Python file (standard library only). It uses i3's own `append_layo
 
 | Window | How it comes back |
 |---|---|
-| Terminals (`xfce4-terminal`) | reopened in the same working directory |
+| Terminals (`xfce4-terminal`) | reopened in the same working directory, with the program that was running in them (see below) |
 | Claude Code sessions in a terminal | reopened with `claude --resume <id>` in the session's directory |
 | Thunar | reopened on the same folder |
 | Firefox | started once; Firefox restores its own windows, which are then swapped into their old slots by title |
 | Flatpak apps | `flatpak run <app-id>` |
 | Anything else | relaunched with the command line its process was started with (`/proc/<pid>/cmdline`) |
+
+### Programs running in terminals
+
+For each terminal, `save` finds the program in the foreground of its shell (e.g. `btop`, `watch -n 2 sensors`, `tail -f log`), and its real working directory. What happens at restore depends on the program:
+
+- **Started again automatically:** monitors, viewers, pagers and editors: `btop`, `htop`, `top`, `atop`, `bpytop`, `nvtop`, `glances`, `nmon`, `watch`, `tail`, `less`, `more`, `man`, `journalctl`, `cava`, `vim`, `nvim`, `vi`, `nano`, `micro`, `hx`, `ranger`, `nnn`, `lf`, `yazi`, `mc`, `ncdu`, `aerc`, `neomutt`. Edit the `RERUN` set at the top of the script to change the list.
+- **Everything else**, and any command containing `sudo`, `doas`, `su`, `pkexec` or `run0`: the terminal opens in the right folder with the command as the newest entry in its history, so **Up, Enter** runs it again. Nothing like `sudo pacman -Syu` or `rm` ever runs by itself at login.
+
+Only the first command of a pipeline is captured (`tail -f log | grep x` comes back as `tail -f log`). Programs started from the history route need bash, which is what the restored terminal runs.
 
 Skipped on purpose: Firefox private windows (Firefox can't restore them) and Prism Launcher's game console windows.
 
@@ -82,10 +91,11 @@ exec autotiling
 
 ## Files
 
-Everything lives in `~/.local/share/i3-session/`:
+Everything lives in `~/.local/share/i3-session/` (set `I3_SESSION_DIR` to use another folder, e.g. to try `save` without touching the real snapshot):
 
 - `session.json`: what to launch, which workspaces go on which monitor, Firefox window titles. You can edit it before restoring.
 - `ws_N.json`: the layout of workspace N, in i3's `append_layout` format.
+- `history.bashrc`: sourced by terminals restored through the history route; it loads your `~/.bashrc` and adds the command to history.
 - `restore.log`: what the last restore launched and any placeholders that stayed empty.
 - `last-restored/`: the snapshot is moved here after a restore, so each snapshot is restored only once.
 
@@ -97,7 +107,7 @@ Everything lives in `~/.local/share/i3-session/`:
 
 ## Limitations
 
-- Terminal support is for **xfce4-terminal** only: it matches windows with `--role`, and reads the working directory from the default `user@host:path` title. Other terminals are relaunched by their command line but start in your home folder.
+- Terminal support is for **xfce4-terminal** only: it matches windows with `--role`, and finds each window's shell through the `WINDOWID` variable xfce4-terminal sets. Other terminals are relaunched by their command line but start in your home folder.
 - Thunar's folder is found by its name (the window title only shows the last path component). With several folders of the same name, the one closest to other restored paths wins.
 - Apps that restore their own windows (Firefox, VS Code) are started once, not once per window.
 - Apps whose windows keep changing class or title while they start can occasionally miss their slot; the empty placeholder is then closed and the window tiles normally.

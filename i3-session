@@ -4,8 +4,8 @@
   i3-session save      snapshot workspaces, layout and how to relaunch each window
   i3-session restore   rebuild the snapshot (run once from i3 at login, then archived)
 
-Snapshot lives in ~/.local/share/i3-session/. Inspect or edit session.json before
-restoring if needed.
+Snapshot lives in ~/.local/share/i3-session/ (or $I3_SESSION_DIR). Inspect or edit
+session.json before restoring if needed.
 """
 import glob
 import json
@@ -18,9 +18,33 @@ import sys
 import time
 
 HOME = os.path.expanduser("~")
-DIR = os.path.join(HOME, ".local/share/i3-session")
+DIR = os.environ.get("I3_SESSION_DIR") or os.path.join(HOME, ".local/share/i3-session")
 SESSION = os.path.join(DIR, "session.json")
 LOG = os.path.join(DIR, "restore.log")
+HISTORY_RC = os.path.join(DIR, "history.bashrc")
+
+# Programs that are safe to start again by themselves in a restored terminal: monitors,
+# viewers, pagers, editors. Anything else is only put in the terminal's history (Up, Enter).
+RERUN = {
+    "btop", "htop", "top", "atop", "bpytop", "nvtop", "glances", "nmon", "watch", "tail",
+    "less", "more", "man", "journalctl", "cava", "vim", "nvim", "vi", "nano", "micro", "hx",
+    "ranger", "nnn", "lf", "yazi", "mc", "ncdu", "aerc", "neomutt",
+}
+PRIVILEGED = {"sudo", "doas", "su", "pkexec", "run0"}
+
+# Sourced by the restored shell instead of ~/.bashrc: puts the command that was running
+# into history at the first prompt (bash loads its history file after the rc files).
+HISTORY_RC_TEXT = """[ -f ~/.bashrc ] && . ~/.bashrc
+__i3s_hist() {
+    PROMPT_COMMAND=$__i3s_pc
+    unset __i3s_pc
+    [ -n "$I3_SESSION_CMD" ] && history -s "$I3_SESSION_CMD"
+    unset I3_SESSION_CMD
+    eval "$PROMPT_COMMAND"
+}
+__i3s_pc=$PROMPT_COMMAND
+PROMPT_COMMAND=__i3s_hist
+"""
 
 
 def i3(*cmd):
@@ -72,6 +96,54 @@ def claude_sessions():
     return out
 
 
+def terminal_shells():
+    """Map X window id -> pid of the shell xfce4-terminal started in that window."""
+    terms = {int(p) for p in subprocess.run(["pgrep", "-x", "xfce4-terminal"],
+                                            capture_output=True, text=True).stdout.split()}
+    out = {}
+    for d in glob.glob("/proc/[0-9]*"):
+        try:
+            if int(stat(d)[4]) not in terms:   # ppid
+                continue
+            with open(os.path.join(d, "environ"), "rb") as f:
+                env = dict(v.split(b"=", 1) for v in f.read().split(b"\0") if b"=" in v)
+            out[int(env[b"WINDOWID"])] = int(os.path.basename(d))
+        except (OSError, KeyError, ValueError):
+            continue
+    return out
+
+
+def stat(proc_dir):
+    """Fields of /proc/<pid>/stat, numbered as in proc(5) (comm may contain spaces)."""
+    with open(os.path.join(proc_dir, "stat")) as f:
+        raw = f.read()
+    return [None, None, None] + raw[raw.rindex(")") + 2:].split()
+
+
+def running_command(shell):
+    """The command running in the foreground of a terminal's shell, as a string, or None."""
+    argv = cmdline(shell)
+    if argv[:2] == ["bash", "-c"] and len(argv) > 2 and argv[2].endswith("; exec bash"):
+        return argv[2][:-len("; exec bash")]   # started by an earlier restore
+    try:
+        fg = int(stat(f"/proc/{shell}")[8])     # tpgid: foreground process group of the tty
+    except (OSError, ValueError):
+        return None
+    if fg <= 0 or fg == shell:
+        return None
+    fgargv = cmdline(fg)
+    return shlex.join(fgargv) if fgargv else None
+
+
+def safe_to_rerun(cmd):
+    try:
+        words = shlex.split(cmd)
+    except ValueError:
+        return False
+    return (bool(words) and os.path.basename(words[0]) in RERUN
+            and not any(os.path.basename(w) in PRIVILEGED for w in words))
+
+
 def flatpak_apps():
     try:
         return subprocess.check_output(
@@ -93,6 +165,7 @@ def find_dirs(name):
 
 def save():
     sessions = claude_sessions()
+    shells = terminal_shells()
     flatpaks = flatpak_apps()
     launches = []          # per-window commands (terminals, file managers)
     once = {}              # commands that restore all their own windows
@@ -112,18 +185,31 @@ def save():
         if cls == "Xfce4-terminal":
             t = title.removeprefix("Terminal - ")
             t = re.sub(r"^\S\s", "", t) if t[:1] and not t[0].isalnum() else t
-            cwd, cmd = HOME, None
+            cwd, cmd, hist = HOME, None, None
+            shell = shells.get(n["window"])
             if t in sessions:
                 sid, cwd = sessions[t]
-                cmd = f"claude --resume {sid}; exec bash"
+                cmd = f"claude --resume {sid}"
             else:
                 m = re.match(r"^[^@\s]+@[^:\s]+:(.+)$", t)
                 if m:
                     cwd = os.path.expanduser(m.group(1))
+                if shell:
+                    try:
+                        cwd = os.readlink(f"/proc/{shell}/cwd")
+                    except OSError:
+                        pass
+                    running = running_command(shell)
+                    if running and safe_to_rerun(running):
+                        cmd = running
+                    elif running:
+                        hist = running
             known_paths.append(cwd)
             argv = ["xfce4-terminal", f"--role={mark}", f"--working-directory={cwd}"]
             if cmd:
-                argv += ["-x", "bash", "-c", cmd]
+                argv += ["-x", "bash", "-c", cmd + "; exec bash"]
+            elif hist:
+                argv += ["-x", "env", f"I3_SESSION_CMD={hist}", "bash", "--rcfile", HISTORY_RC]
             launches.append(argv)
             node["swallows"] = [{"window_role": f"^{mark}$"}]
         elif cls == "Thunar":
@@ -196,6 +282,8 @@ def save():
         launches.append(["thunar", path])
 
     os.makedirs(DIR, exist_ok=True)
+    with open(HISTORY_RC, "w") as f:
+        f.write(HISTORY_RC_TEXT)
     for ws in workspaces:
         with open(ws["layout_file"], "w") as f:
             for node in ws["layout"]:
