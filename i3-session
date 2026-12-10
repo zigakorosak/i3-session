@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""Save and restore the i3 layout plus the apps in it.
+
+  i3-session save      snapshot workspaces, layout and how to relaunch each window
+  i3-session restore   rebuild the snapshot (run once from i3 at login, then archived)
+
+Snapshot lives in ~/.local/share/i3-session/. Inspect or edit session.json before
+restoring if needed.
+"""
+import glob
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+DIR = os.path.join(HOME, ".local/share/i3-session")
+SESSION = os.path.join(DIR, "session.json")
+LOG = os.path.join(DIR, "restore.log")
+
+
+def i3(*cmd):
+    return json.loads(subprocess.check_output(["i3-msg", *cmd]))
+
+
+def tree():
+    return i3("-t", "get_tree")
+
+
+def cmdline(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return [a.decode() for a in f.read().split(b"\0") if a]
+    except OSError:
+        return []
+
+
+def window_pid(wid):
+    try:
+        return int(subprocess.check_output(
+            ["xdotool", "getwindowpid", str(wid)], stderr=subprocess.DEVNULL))
+    except Exception:
+        return None
+
+
+def claude_sessions():
+    """Map the title shown in the terminal to (session id, cwd) for running Claude sessions."""
+    out = {}
+    for f in glob.glob(os.path.join(HOME, ".claude/sessions/*.json")):
+        try:
+            s = json.load(open(f))
+            if s.get("kind") != "interactive":
+                continue
+            os.kill(s["pid"], 0)
+        except Exception:
+            continue
+        logs = glob.glob(os.path.join(HOME, ".claude/projects/*", s["sessionId"] + ".jsonl"))
+        if not logs:
+            continue
+        title = None
+        with open(logs[0], errors="replace") as log:
+            for line in log:
+                m = re.search(r'"(customTitle|aiTitle)":"((?:[^"\\]|\\.)*)"', line)
+                if m:
+                    title = json.loads('"' + m.group(2) + '"')
+        if title:
+            out[title] = (s["sessionId"], s["cwd"])
+    return out
+
+
+def flatpak_apps():
+    try:
+        return subprocess.check_output(
+            ["flatpak", "ps", "--columns=application"], text=True).split()
+    except Exception:
+        return []
+
+
+def find_dirs(name):
+    try:
+        out = subprocess.run(
+            ["find", HOME, "-xdev", "-type", "d", "-name", name,
+             "-not", "-path", "*/.cache/*", "-not", "-path", "*/node_modules/*"],
+            capture_output=True, text=True, timeout=30).stdout
+        return [p for p in out.splitlines() if p]
+    except Exception:
+        return []
+
+
+def save():
+    sessions = claude_sessions()
+    flatpaks = flatpak_apps()
+    launches = []          # per-window commands (terminals, file managers)
+    once = {}              # commands that restore all their own windows
+    firefox = []
+    thunar = []            # resolved after all known paths are collected
+    known_paths = []
+    counter = [0]
+
+    def leaf(n):
+        p = n.get("window_properties") or {}
+        cls, inst, title = p.get("class", ""), p.get("instance", ""), n.get("name") or ""
+        counter[0] += 1
+        mark = f"rs_{counter[0]}"
+        node = {"type": "con", "percent": n.get("percent"), "name": title, "marks": [mark]}
+        pid = window_pid(n["window"])
+
+        if cls == "Xfce4-terminal":
+            t = title.removeprefix("Terminal - ")
+            t = re.sub(r"^\S\s", "", t) if t[:1] and not t[0].isalnum() else t
+            cwd, cmd = HOME, None
+            if t in sessions:
+                sid, cwd = sessions[t]
+                cmd = f"claude --resume {sid}; exec bash"
+            else:
+                m = re.match(r"^[^@\s]+@[^:\s]+:(.+)$", t)
+                if m:
+                    cwd = os.path.expanduser(m.group(1))
+            known_paths.append(cwd)
+            argv = ["xfce4-terminal", f"--role={mark}", f"--working-directory={cwd}"]
+            if cmd:
+                argv += ["-x", "bash", "-c", cmd]
+            launches.append(argv)
+            node["swallows"] = [{"window_role": f"^{mark}$"}]
+        elif cls == "Thunar":
+            folder = title.rsplit(" - Thunar", 1)[0]
+            thunar.append((folder, mark))
+            node["swallows"] = [{"class": "^Thunar$", "title": "^" + re.escape(title) + "$"}]
+        elif cls == "firefox":
+            if "Private Browsing" in title:
+                return None    # Firefox can't restore private windows
+            firefox.append({"mark": mark, "title": title})
+            once["firefox"] = ["firefox"]
+            node["swallows"] = [{"class": "^firefox$"}]
+        elif title.startswith("Console window for"):
+            return None        # Prism's game console only exists while the game runs
+        else:
+            app = next((a for a in flatpaks if cls.lower() in a.lower()), None)
+            argv = ["flatpak", "run", app] if app else cmdline(pid) if pid else []
+            if not argv:
+                return None
+            if cls == "code-oss":
+                argv = ["code"]  # Code reopens its own windows
+            for a in argv[1:]:
+                if a.startswith("/"):
+                    known_paths.append(a)
+            once[" ".join(argv)] = argv
+            node["swallows"] = [{"class": "^" + re.escape(cls) + "$",
+                                 "instance": "^" + re.escape(inst) + "$"}]
+        return node
+
+    def conv(n):
+        if n.get("window"):
+            return None if n.get("swallows") else leaf(n)  # skip leftover placeholders
+        kids = [k for k in (conv(c) for c in n.get("nodes", [])) if k]
+        if not kids:
+            return None
+        return {"type": "con", "layout": n["layout"], "percent": n.get("percent"), "nodes": kids}
+
+    workspaces, visible = [], []
+    focused_ws = None
+    current = {w["name"]: w for w in i3("-t", "get_workspaces")}
+    for out in tree()["nodes"]:
+        if out["name"].startswith("__"):
+            continue
+        content = next(c for c in out["nodes"] if c["type"] == "con" and c["name"] == "content")
+        for ws in content["nodes"]:
+            info = current.get(ws["name"], {})
+            if info.get("visible"):
+                visible.append(ws["name"])
+            if info.get("focused"):
+                focused_ws = ws["name"]
+            body = conv({"layout": ws["layout"], "nodes": ws["nodes"]})
+            floats = []
+            for f in ws.get("floating_nodes", []):
+                kids = [k for k in (conv(c) for c in f["nodes"]) if k]
+                if kids:
+                    floats.append({"type": "floating_con", "rect": f["rect"], "nodes": kids})
+            if not body and not floats:
+                continue
+            path = os.path.join(DIR, f"ws_{ws['num']}.json")
+            workspaces.append({"name": ws["name"], "output": out["name"], "layout_file": path,
+                               "layout": [x for x in [body, *floats] if x]})
+
+    for folder, mark in thunar:
+        if folder in (os.path.basename(HOME), "Home"):
+            path = HOME
+        else:
+            cands = find_dirs(folder)
+            score = lambda c: max((len(os.path.commonpath([c, k])) for k in known_paths), default=0)
+            path = max(cands, key=score) if cands else HOME
+        launches.append(["thunar", path])
+
+    os.makedirs(DIR, exist_ok=True)
+    for ws in workspaces:
+        with open(ws["layout_file"], "w") as f:
+            for node in ws["layout"]:
+                json.dump(node, f, indent=2, ensure_ascii=False)
+                f.write("\n")
+    data = {
+        "saved": time.strftime("%F %T"),
+        "workspaces": [{k: v for k, v in w.items() if k != "layout"} for w in workspaces],
+        "visible": visible,
+        "focused": focused_ws,
+        "launch": launches + list(once.values()),
+        "firefox": firefox,
+    }
+    with open(SESSION, "w") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+    print(f"saved {len(workspaces)} workspaces, {len(data['launch'])} launch commands -> {SESSION}")
+
+
+def placeholders(n, acc):
+    if n.get("type") == "dockarea":
+        return acc     # bar docks also carry swallows; leave them alone
+    if n.get("swallows"):
+        acc.append(n)     # placeholders are X windows too; real windows have empty swallows
+    for c in n.get("nodes", []) + n.get("floating_nodes", []):
+        placeholders(c, acc)
+    return acc
+
+
+def windows(n, acc):
+    if n.get("window") and not n.get("swallows"):
+        acc.append(n)
+    for c in n.get("nodes", []) + n.get("floating_nodes", []):
+        windows(c, acc)
+    return acc
+
+
+def fix_firefox(entries):
+    """Firefox windows can only be matched by class, so swap them into the right slots by title."""
+    for e in entries:
+        wins = windows(tree(), [])
+        slot = next((w for w in wins if e["mark"] in w.get("marks", [])), None)
+        want = next((w for w in wins if (w.get("window_properties") or {}).get("class") == "firefox"
+                     and w.get("name") == e["title"]), None)
+        if not slot or not want or slot["id"] == want["id"]:
+            continue
+        other = next((m for m in want.get("marks", []) if m.startswith("rs_")), None)
+        i3(f'[con_id={slot["id"]}] swap container with con_id {want["id"]}')
+        # marks travel with containers; re-point them at the slots
+        i3(f'[con_id={want["id"]}] mark --replace {e["mark"]}')
+        if other:
+            i3(f'[con_id={slot["id"]}] mark --replace {other}')
+
+
+def restore():
+    if not os.path.exists(SESSION):
+        return
+    data = json.load(open(SESSION))
+    archive = os.path.join(DIR, "last-restored")
+    shutil.rmtree(archive, ignore_errors=True)
+    os.makedirs(archive)
+    sys.stdout = sys.stderr = open(LOG, "w", buffering=1)
+    print("restoring snapshot from", data["saved"])
+
+    for ws in data["workspaces"]:
+        i3(f'workspace {json.dumps(ws["name"])}; move workspace to output {ws["output"]}; '
+           f'append_layout {json.dumps(ws["layout_file"])}')
+    for argv in data["launch"]:
+        print("launch:", shlex.join(argv))
+        try:
+            subprocess.Popen(argv, cwd=HOME, start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as e:
+            print("  failed:", e)
+
+    deadline = time.time() + 90
+    while time.time() < deadline and placeholders(tree(), []):
+        time.sleep(1)
+    time.sleep(3)  # let Firefox finish putting titles on restored windows
+    fix_firefox(data["firefox"])
+
+    for p in placeholders(tree(), []):
+        print("unfilled placeholder:", p.get("name"))
+        i3(f'[con_id={p["id"]}] kill')
+    for w in windows(tree(), []):
+        for m in w.get("marks", []):
+            if m.startswith("rs_"):
+                i3(f'unmark {m}')
+
+    for name in data["visible"]:
+        i3(f"workspace {json.dumps(name)}")
+    if data["focused"]:
+        i3(f'workspace {json.dumps(data["focused"])}')
+
+    for f in [SESSION] + [w["layout_file"] for w in data["workspaces"]]:
+        shutil.move(f, archive)
+    print("done")
+
+
+if __name__ == "__main__":
+    {"save": save, "restore": restore}.get(sys.argv[1] if len(sys.argv) > 1 else "", lambda: sys.exit(__doc__))()
