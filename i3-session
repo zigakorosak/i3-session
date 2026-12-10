@@ -32,6 +32,19 @@ RERUN = {
 }
 PRIVILEGED = {"sudo", "doas", "su", "pkexec", "run0"}
 
+# Supported terminals, by window class: process name, title prefix, how to open a window
+# that only its placeholder swallows (in a folder), and the flag that runs a command in it.
+TERMINALS = {
+    "Xfce4-terminal": dict(
+        proc="xfce4-terminal", prefix="Terminal - ", exec="-x",
+        open=lambda mark, cwd: ["xfce4-terminal", f"--role={mark}", f"--working-directory={cwd}"],
+        swallow=lambda mark: {"window_role": f"^{mark}$"}),
+    "Alacritty": dict(
+        proc="alacritty", prefix="", exec="-e",
+        open=lambda mark, cwd: ["alacritty", "--class", f"Alacritty,{mark}", "--working-directory", cwd],
+        swallow=lambda mark: {"class": "^Alacritty$", "instance": f"^{mark}$"}),
+}
+
 # Sourced by the restored shell instead of ~/.bashrc: puts the command that was running
 # into history at the first prompt (bash loads its history file after the rc files).
 HISTORY_RC_TEXT = """[ -f ~/.bashrc ] && . ~/.bashrc
@@ -97,9 +110,11 @@ def claude_sessions():
 
 
 def terminal_shells():
-    """Map X window id -> pid of the shell xfce4-terminal started in that window."""
-    terms = {int(p) for p in subprocess.run(["pgrep", "-x", "xfce4-terminal"],
-                                            capture_output=True, text=True).stdout.split()}
+    """Map X window id -> pid of the shell a terminal started in that window."""
+    terms = set()
+    for t in TERMINALS.values():
+        terms |= {int(p) for p in subprocess.run(["pgrep", "-x", t["proc"]],
+                                                 capture_output=True, text=True).stdout.split()}
     out = {}
     for d in glob.glob("/proc/[0-9]*"):
         try:
@@ -182,8 +197,9 @@ def save():
         node = {"type": "con", "percent": n.get("percent"), "name": title, "marks": [mark]}
         pid = window_pid(n["window"])
 
-        if cls == "Xfce4-terminal":
-            t = title.removeprefix("Terminal - ")
+        if cls in TERMINALS:
+            term = TERMINALS[cls]
+            t = title.removeprefix(term["prefix"])
             t = re.sub(r"^\S\s", "", t) if t[:1] and not t[0].isalnum() else t
             cwd, cmd, hist = HOME, None, None
             shell = shells.get(n["window"])
@@ -205,13 +221,13 @@ def save():
                     elif running:
                         hist = running
             known_paths.append(cwd)
-            argv = ["xfce4-terminal", f"--role={mark}", f"--working-directory={cwd}"]
+            argv = term["open"](mark, cwd)
             if cmd:
-                argv += ["-x", "bash", "-c", cmd + "; exec bash"]
+                argv += [term["exec"], "bash", "-c", cmd + "; exec bash"]
             elif hist:
-                argv += ["-x", "env", f"I3_SESSION_CMD={hist}", "bash", "--rcfile", HISTORY_RC]
+                argv += [term["exec"], "env", f"I3_SESSION_CMD={hist}", "bash", "--rcfile", HISTORY_RC]
             launches.append(argv)
-            node["swallows"] = [{"window_role": f"^{mark}$"}]
+            node["swallows"] = [term["swallow"](mark)]
         elif cls == "Thunar":
             folder = title.rsplit(" - Thunar", 1)[0]
             thunar.append((folder, mark))

@@ -8,7 +8,7 @@ It's a single Python file (standard library only). It uses i3's own `append_layo
 
 | Window | How it comes back |
 |---|---|
-| Terminals (`xfce4-terminal`) | reopened in the same working directory, with the program that was running in them (see below) |
+| Terminals (`xfce4-terminal`, `alacritty`) | reopened in the same working directory, with the program that was running in them (see below) |
 | Claude Code sessions in a terminal | reopened with `claude --resume <id>` in the session's directory |
 | Thunar | reopened on the same folder |
 | Firefox | started once; Firefox restores its own windows, which are then swapped into their old slots by title |
@@ -107,7 +107,7 @@ Everything lives in `~/.local/share/i3-session/` (set `I3_SESSION_DIR` to use an
 
 ## Limitations
 
-- Terminal support is for **xfce4-terminal** only: it matches windows with `--role`, and finds each window's shell through the `WINDOWID` variable xfce4-terminal sets. Other terminals are relaunched by their command line but start in your home folder.
+- Supported terminals: **xfce4-terminal** (placed with `--role`) and **Alacritty** (placed with `--class Alacritty,rs_N`, so restored windows keep the instance name `rs_N`). Each window's shell is found through the `WINDOWID` variable these terminals set. Other terminals are relaunched by their command line but come back empty, in your home folder. Adding one is an entry in the `TERMINALS` table. Other terminals are relaunched by their command line but start in your home folder.
 - Thunar's folder is found by its name (the window title only shows the last path component). With several folders of the same name, the one closest to other restored paths wins.
 - Apps that restore their own windows (Firefox, VS Code) are started once, not once per window.
 - Apps whose windows keep changing class or title while they start can occasionally miss their slot; the empty placeholder is then closed and the window tiles normally.
